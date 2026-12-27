@@ -1,3 +1,3 @@
-import { handleRequest } from '../src/server.js';
+import { handleApiRequest } from '../src/api.js';
 
-export default handleRequest;
+export default handleApiRequest;

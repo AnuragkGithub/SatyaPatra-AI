@@ -8,6 +8,7 @@ import sharp from 'sharp';
 import { read, PROMPTS, SYSTEM_PROMPT } from '../src/model.js';
 import { verifyDocument } from '../src/engine.js';
 import { createAppServer } from '../src/server.js';
+import apiHandler from '../api/index.js';
 import { cropEvidence, normalizeLocation, prepareDocument } from '../src/document.js';
 import { caseSpecs } from '../src/generate-stress.js';
 import { convertDocVqa } from '../src/load-docvqa.js';
@@ -187,4 +188,42 @@ test('mock-mode API serves dashboard assets, stress set, and never accepts mock 
     assert.equal(stressVerify.status, 'ABSTAIN');
     assert.equal(stressVerify.inference_mode, 'mock');
   });
+});
+
+test('serverless api/index.js serves only /api/* routes and handles Vercel rewrites without touching public/', async t => {
+  const apiServer = http.createServer(apiHandler);
+  await new Promise(resolve => apiServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => apiServer.close(resolve)));
+
+  await withEnvironment({ PATRAM_MOCK: '1', PATRAM_URL: undefined }, async () => {
+    const base = `http://127.0.0.1:${apiServer.address().port}`;
+
+    // Non-API paths must never be served by the serverless function.
+    assert.equal((await fetch(`${base}/`)).status, 404);
+    assert.equal((await fetch(`${base}/index.html`)).status, 404);
+    assert.equal((await fetch(`${base}/styles.css`)).status, 404);
+    assert.equal((await fetch(`${base}/app.js`)).status, 404);
+
+    // Direct API path.
+    const health = await fetch(`${base}/api/health`).then(r => r.json());
+    assert.equal(health.status, 'ok');
+    assert.equal(health.stress_set_count, 76);
+
+    // Rewritten API path as sent by vercel.json.
+    const rewrittenHealth = await fetch(`${base}/api/index?__path=health`).then(r => r.json());
+    assert.equal(rewrittenHealth.status, 'ok');
+    assert.equal(rewrittenHealth.stress_set_count, 76);
+
+    const rewrittenStress = await fetch(`${base}/api/index?__path=stress-set&corruption=handwriting`).then(r => r.json());
+    assert.equal(rewrittenStress.filtered, 6);
+
+    const rewrittenImage = await fetch(`${base}/api/index?__path=stress-set/image/${encodeURIComponent(rewrittenStress.items[0].id)}`);
+    assert.equal(rewrittenImage.status, 200);
+    assert.equal(rewrittenImage.headers.get('content-type'), 'image/png');
+  });
+
+  const apiSource = await fs.readFile(path.join(process.cwd(), 'src/api.js'), 'utf8');
+  const entrySource = await fs.readFile(path.join(process.cwd(), 'api/index.js'), 'utf8');
+  assert.doesNotMatch(apiSource, /public|app\.js|app\.mjs|index\.html|styles\.css/);
+  assert.doesNotMatch(entrySource, /public|app\.js|app\.mjs|index\.html|styles\.css|server\.js/);
 });
