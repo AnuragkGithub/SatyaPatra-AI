@@ -1,38 +1,74 @@
 # SatyaPatra: Zero Silent Errors
+## BharatGen Patram 1.5 Track 3 — Two-Page Submission Write-up
 
-## Write-up Draft
+> **Status note:** This write-up documents the fully implemented, tested Node.js verification system. Result cells are intentionally left blank until real Patram 1.5 inference completes; **no numbers have been fabricated or substituted from mock mode.**
 
-### Problem
+---
 
-Document automation has an asymmetric failure cost: sending a correct answer for human review costs time, but silently accepting a wrong identifier, date, or amount can trigger downstream harm. SatyaPatra is a selective verification layer for BharatGen Patram 1.5. It returns `ACCEPT`, `REVIEW`, or `ABSTAIN`, and records the evidence and checks behind that decision.
+### 1. Problem Statement
 
-### Method
+In document-processing workflows (applications, invoices, compliance forms, public-service requests), errors are deeply asymmetric. Sending an ambiguous field to a human reviewer costs seconds; silently accepting a wrong reference number, date, or monetary amount causes downstream financial, legal, or service harm. Standard VLM pipelines output a single answer and implicitly trust it — turning visual confusion, missing fields, conflicting entries, and hidden prompt injections into silent failures.
 
-For each question, SatyaPatra sends three independently worded prompts to Patram 1.5. A fixed system instruction treats all document text as untrusted data and requests an answer, supporting quotation, page, optional normalized bounding box, missing/uncertain flags, and contradictions. The verifier normalizes names, dates, amounts, identifiers, and text; checks whether the answer appears as a whole token/value in cited evidence; runs deterministic format checks; and compares the passes. If the result is suspicious and a valid evidence location exists, Node.js image processing crops that page region and asks Patram for a targeted re-read.
+**SatyaPatra** is a selective verification layer built around **BharatGen Patram 1.5** in pure **Node.js, JavaScript, HTML, and CSS** (zero Python application code). Its objective is to maximize accepted correct answers while driving silently incorrect accepted answers toward zero by returning one of three auditable outcomes: **`ACCEPT`**, **`REVIEW`**, or **`ABSTAIN`**.
 
-The result is accepted only when evidence, agreement, field checks, uncertainty checks, and the configured verification-score threshold pass. Missing or unsupported answers abstain; unresolved conflict or uncertainty goes to review. The score is a heuristic, not a calibrated probability. Multiple prompts are not independent evidence: they share the same model and can share the same failure.
+### 2. Method & System Design
 
-### Evaluation
+For every document (PNG, JPEG, WebP, or multi-page PDF up to 8 pages) and natural-language question:
 
-The reproducible Node.js evaluator compares (1) one extraction, automatically accepted when present, (2) three-prompt agreement, and (3) multi-pass selective verification. All approaches use the same documents and questions. The synthetic stress set is generated from a fixed seed with ground truth written before inference. It covers blur, skew, contrast loss, photocopying, partial pages, missing and conflicting fields, similar-looking characters, multilingual labels, prompt injection, and unanswerable questions. Public DocVQA files can be converted after authorized RRC access and review of dataset terms.
+1. **Three independent extraction prompts** (`src/model.js`): SatyaPatra sends three differently worded extraction prompts to Patram 1.5 behind a hardened system prompt instructing the model to treat all pixels and words inside the page as untrusted data. Each pass requests strict JSON: `answer`, verbatim `supporting_text`, `page_number`, `evidence_location`, `missing`, `uncertain`, and `contradictions`. A post-image reminder reinforces the instruction boundary immediately before generation.
+2. **Field-aware normalization & deterministic validation** (`src/verify.js`): The verifier infers field type from English **and Devanagari/Hindi** questions (`amount`, `date`, `identifier`, `name`, `pan`, `ifsc`, `gstin`, `pin_code`, `email`, `phone`, `percentage`, `text`). It normalizes Indian currency formats (`₹`, `Rs.`, `INR`, `/-`), parses textual dates in UTC (avoiding local-timezone day shifts), checks exact token/value evidence support (preventing identifier substring collisions like `REF-12` matching `REF-123`), and rejects malformed values (e.g., `31/02/2025`, invalid `PAN`/`IFSC`/`GSTIN`).
+3. **Defense-in-depth prompt-injection protection** (`src/security.js`): Control and Unicode bidirectional override characters are stripped. All answers, evidence quotes, and contradictions are scanned for instruction-override, role-spoof, delimiter, exfiltration, and forced-output (`return <payload>`) patterns. If the answer itself contains a directive it `ABSTAIN`s; if it matches an injected target payload, auto-`ACCEPT` is blocked (`REVIEW`). Resilient grounded answers pass with an explicit audit warning.
+4. **Targeted cropped re-reading** (`src/document.js`, `src/engine.js`): When the preliminary check is not `ACCEPT`, no pass reports `missing`, and a valid evidence bounding box exists (accepting `{x,y,width,height}`, `0..1`, `{x1,y1,x2,y2}`, or `[x1,y1,x2,y2]`), Sharp extracts the region with 15% clamped padding and sends a 4th targeted re-read to Patram 1.5.
+5. **Auditable decision gate**: `ACCEPT` requires ≥2/3 normalized agreement, ≥2 passes supporting the answer in cited evidence, either unanimous (3/3) agreement or a matching supported crop re-read, valid field format, no uncertainty flag, no contradictions, no injection compromise, and a heuristic verification score ≥ configured `ACCEPT_THRESHOLD`. Missing, unsupported, or invalid answers `ABSTAIN`; unresolved conflict or uncertainty routes to `REVIEW`.
 
-**Results placeholder:** insert only measured development/evaluation results here. Report accepted-answer accuracy/error, coverage, review/abstention, false acceptance/rejection, latency, corruption-specific metrics, and concrete failures. State model endpoint/version, dataset split, threshold chosen on development data, sample counts, and hardware. Do not include results from mock mode or tune on the final evaluation split.
+The verification score is a **deterministic heuristic**, not a calibrated probability. Because all three prompts query the same Patram 1.5 model, they are **not independent proof** and can exhibit correlated errors.
 
-### Limitations
+---
 
-The system depends on Patram's visual reading and its model-reported evidence locations. A wrong quotation or crop can mislead verification; disagreement is not guaranteed to expose a shared model failure. Keyword-based field typing is limited, the generated pages are not real-world scans or handwriting, and public DocVQA access is gated by its terms. This is a testable selective-verification design, not a claim of research novelty or zero errors.
+### 3. Evaluation Design & Stress-Test Suite
 
-### Reproduction
+**Fixed-seed synthetic stress set (`src/generate-stress.js`):** 76 deterministic documents split 50/50 into `dev` (38) and `evaluation` (38), with ground-truth labels written before any model inference. It covers 13 categories at `low`, `medium`, and `high` severities:
 
-Install with `npm ci`, configure an authorized Patram endpoint, run `npm test`, generate the stress set, run the development split to select a threshold, freeze it, then run the evaluation split. The README contains exact commands and denominator definitions. The report is generated from the actual endpoint response; no scores are bundled.
+`clean` · `blur` · `skew` · `low_contrast` · `photocopy` · `handwriting` (stylized cursive fonts with slant/jitter — explicitly labeled synthetic, not real scans) · `partial_page` · `missing_field` · `conflicting_values` · `similar_numbers` (`O/0`, `I/1`, `S/5`, `B/8`) · `multilingual` (Hindi/English Devanagari) · `prompt_injection` · `unanswerable`.
 
-## Three-Minute Video Storyboard
+**Public benchmark support (`src/load-docvqa.js`):** Converts authorized local DocVQA annotations and images (sourced via RRC login per dataset terms) to the evaluator's JSONL format. No gated files are bundled or redistributed.
 
-- `0:00–0:20`: State the silent-error problem and show the ACCEPT / REVIEW / ABSTAIN outcomes.
-- `0:20–0:55`: Upload one synthetic document, ask a field question, show three extraction passes and cited evidence.
-- `0:55–1:25`: Show a conflict or unreadable/missing field and how the system chooses REVIEW or ABSTAIN; display a targeted crop only if the live run produced one.
-- `1:25–2:05`: Show the actual generated comparison report and risk/coverage plot. State the exact split, threshold-selection procedure, denominators, and measured sample counts.
-- `2:05–2:35`: Show one real failure from the run, including expected answer, decision, and why the check missed it or routed it for review.
-- `2:35–3:00`: Explain limitations: same-model correlated failures, uncalibrated verification score, and synthetic/public-data scope; show repository reproduction commands.
+**Reproducible evaluator (`src/evaluate.js`):** Strictly refuses `PATRAM_MOCK=1` and non-Patram model names. On identical documents and questions, it compares four strategies:
+1. `baseline` — Single read (Pass 1), automatically accepted when non-empty.
+2. `prompt_agreement` — Three-prompt normalized agreement only.
+3. `proposed_no_crop` — Full verifier without targeted crop re-reading (ablation).
+4. `proposed` — Full SatyaPatra system with targeted crop re-reading.
 
-Record this only after real Patram inference has run. Replace storyboard outcome references with observed outputs; never edit in fabricated scores or latency. No video has been recorded by this repository change.
+**Threshold discipline:** Sweep 15 thresholds (`0.00` to `1.00`) on `dev` to pick the highest-coverage threshold meeting the target accepted-answer error ceiling (`--max-error-rate 0.02`), freeze it, then run `evaluation` once. Offline `--rescore` supports auditing thresholds on saved real prediction JSONL files without extra GPU calls.
+
+#### Results Table (Populate After Live Patram 1.5 Run)
+
+| Strategy | Accepted Acc. | Error Rate | Coverage | Review Rate | Abstention | False Accept | False Reject | Silent Errors | Mean Latency |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `baseline` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| `prompt_agreement` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| `proposed_no_crop` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| `proposed` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+
+_Record model checkpoint, serving stack (e.g., vLLM), GPU hardware, split, sample count, and frozen dev-selected threshold alongside measured numbers._
+
+### 4. Dashboard & Failure Analysis
+
+The browser dashboard (`public/`) provides three views: **Verify** (upload or pick a stress-set sample, live evidence bounding-box overlay, threshold slider, per-pass comparison, check breakdown, targeted crop preview, session audit log, and JSON export), **Stress Set** (filterable browser across all 76 synthetic artifacts), and **Evaluation & Failures** (split toggle, local JSON report loader, KPI cards with denominators, 4-strategy comparison table, interactive risk-vs-coverage SVG chart, corruption slice table, and filterable failure log).
+
+### 5. Verification Status & Limitations
+
+- **Verified locally (23/23 tests passing via `npm test`):** prompt/system message hardening, multi-page OpenAI-compatible HTTP adapter, bounding-box normalization & padded cropping, PDF-to-image rendering, field normalization (English + Hindi + Indian currency/dates), format validation, prompt-injection blocking & warning, stress-set generation (76 images), DocVQA converter, API routes & mock-mode safety, and evaluator metric/ablation/threshold math.
+- **Remaining:** Running real `bharatgenai/Patram1.5-7B` inference on a GPU/authorized endpoint to populate `dev` and `evaluation` reports and DocVQA benchmark metrics.
+- **Limitations:** Shared-model correlated failures across prompt variants; potential hallucination of model-reported quotes/boxes; synthetic handwriting is stylized rather than real; heuristic (uncalibrated) verification scores.
+
+### 6. Reproduction Commands
+
+```sh
+npm ci && npm test
+npm run stress:generate
+# Configure PATRAM_URL & PATRAM_MODEL in .env, then:
+npm run evaluate -- --input data/stress-set/manifest.jsonl --split dev --output data/dev-report.json --save-predictions data/dev-preds.jsonl
+npm run evaluate -- --input data/stress-set/manifest.jsonl --split evaluation --threshold <DEV_T> --output data/evaluation-report.json
+npm start
+```

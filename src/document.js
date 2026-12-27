@@ -4,6 +4,53 @@ import { createCanvas } from '@napi-rs/canvas';
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const MAX_IMAGE_PIXELS = 40_000_000;
 
+export function normalizeLocation(raw) {
+  if (!raw) return null;
+  let x; let y; let width; let height;
+
+  if (Array.isArray(raw) && raw.length === 4 && raw.every(v => Number.isFinite(Number(v)))) {
+    const [x1, y1, x2, y2] = raw.map(Number);
+    x = x1;
+    y = y1;
+    width = x2 - x1;
+    height = y2 - y1;
+  } else if (typeof raw === 'object') {
+    if ([raw.x, raw.y, raw.width, raw.height].every(v => v !== undefined && Number.isFinite(Number(v)))) {
+      x = Number(raw.x);
+      y = Number(raw.y);
+      width = Number(raw.width);
+      height = Number(raw.height);
+    } else if ([raw.x1, raw.y1, raw.x2, raw.y2].every(v => v !== undefined && Number.isFinite(Number(v)))) {
+      x = Number(raw.x1);
+      y = Number(raw.y1);
+      width = Number(raw.x2) - x;
+      height = Number(raw.y2) - y;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+
+  // Convert normalized 0..1 coordinates to 0..1000 space when clearly fractional.
+  const maxCoord = Math.max(Math.abs(x), Math.abs(y), Math.abs(x + width), Math.abs(y + height));
+  if (maxCoord > 0 && maxCoord <= 1.001) {
+    x *= 1000;
+    y *= 1000;
+    width *= 1000;
+    height *= 1000;
+  }
+
+  if (width <= 0 || height <= 0) return null;
+  if (x < 0 || y < 0 || x + width > 1000 || y + height > 1000) return null;
+  return {
+    x: Number(x.toFixed(2)),
+    y: Number(y.toFixed(2)),
+    width: Number(width.toFixed(2)),
+    height: Number(height.toFixed(2))
+  };
+}
+
 function dataUrlBuffer(data, mimeType) {
   if (typeof data === 'string' && data.startsWith('data:')) {
     const match = data.match(/^data:(image\/(?:png|jpeg|webp)|application\/pdf);base64,([\s\S]+)$/i);
@@ -27,7 +74,13 @@ async function normalizeImage(buffer) {
     .resize({ width: 2400, height: 3200, fit: 'inside', withoutEnlargement: true })
     .jpeg({ quality: 92 })
     .toBuffer();
-  return { buffer: normalized, dataUrl: `data:image/jpeg;base64,${normalized.toString('base64')}`, width: metadata.width, height: metadata.height };
+  const normMeta = await sharp(normalized).metadata();
+  return {
+    buffer: normalized,
+    dataUrl: `data:image/jpeg;base64,${normalized.toString('base64')}`,
+    width: normMeta.width ?? metadata.width,
+    height: normMeta.height ?? metadata.height
+  };
 }
 
 async function renderPdf(buffer, maxPages) {
@@ -67,14 +120,40 @@ export async function prepareDocument(input, { maxBytes = 15 * 1024 * 1024, maxP
   return [await normalizeImage(buffer)];
 }
 
-export async function cropEvidence(page, location) {
-  if (!location || ![location.x, location.y, location.width, location.height].every(Number.isFinite)) return null;
+export async function cropEvidence(page, rawLocation, { paddingRatio = 0.15 } = {}) {
+  const location = normalizeLocation(rawLocation);
+  if (!location) return null;
   const { width, height } = await sharp(page.buffer).metadata();
-  const left = Math.floor((location.x / 1000) * width);
-  const top = Math.floor((location.y / 1000) * height);
-  const cropWidth = Math.floor((location.width / 1000) * width);
-  const cropHeight = Math.floor((location.height / 1000) * height);
-  if (location.x < 0 || location.y < 0 || location.width <= 0 || location.height <= 0 || location.x + location.width > 1000 || location.y + location.height > 1000 || cropWidth < 8 || cropHeight < 8) return null;
-  const cropped = await sharp(page.buffer).extract({ left, top, width: cropWidth, height: cropHeight }).jpeg({ quality: 94 }).toBuffer();
-  return { buffer: cropped, dataUrl: `data:image/jpeg;base64,${cropped.toString('base64')}`, width: cropWidth, height: cropHeight };
+  if (!width || !height) return null;
+
+  const padX = location.width * paddingRatio;
+  const padY = location.height * paddingRatio;
+  const paddedLocation = {
+    x: Math.max(0, Number((location.x - padX).toFixed(2))),
+    y: Math.max(0, Number((location.y - padY).toFixed(2))),
+    width: 0,
+    height: 0
+  };
+  paddedLocation.width = Math.min(1000 - paddedLocation.x, Number((location.width + padX * 2).toFixed(2)));
+  paddedLocation.height = Math.min(1000 - paddedLocation.y, Number((location.height + padY * 2).toFixed(2)));
+
+  const left = Math.max(0, Math.floor((paddedLocation.x / 1000) * width));
+  const top = Math.max(0, Math.floor((paddedLocation.y / 1000) * height));
+  const cropWidth = Math.min(width - left, Math.floor((paddedLocation.width / 1000) * width));
+  const cropHeight = Math.min(height - top, Math.floor((paddedLocation.height / 1000) * height));
+  if (cropWidth < 8 || cropHeight < 8) return null;
+
+  const cropped = await sharp(page.buffer)
+    .extract({ left, top, width: cropWidth, height: cropHeight })
+    .jpeg({ quality: 95 })
+    .toBuffer();
+
+  return {
+    buffer: cropped,
+    dataUrl: `data:image/jpeg;base64,${cropped.toString('base64')}`,
+    width: cropWidth,
+    height: cropHeight,
+    location,
+    padded_location: paddedLocation
+  };
 }

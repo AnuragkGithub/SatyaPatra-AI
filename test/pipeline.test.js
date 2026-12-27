@@ -8,7 +8,7 @@ import sharp from 'sharp';
 import { read, PROMPTS, SYSTEM_PROMPT } from '../src/model.js';
 import { verifyDocument } from '../src/engine.js';
 import { createAppServer } from '../src/server.js';
-import { prepareDocument } from '../src/document.js';
+import { cropEvidence, normalizeLocation, prepareDocument } from '../src/document.js';
 import { caseSpecs } from '../src/generate-stress.js';
 import { convertDocVqa } from '../src/load-docvqa.js';
 
@@ -34,6 +34,20 @@ test('three prompt variants share an injection-resistant system message', () => 
   assert.match(SYSTEM_PROMPT, /contradictions/);
 });
 
+test('normalizeLocation handles multiple bbox formats and cropEvidence applies clamped padding', async () => {
+  assert.deepEqual(normalizeLocation({ x: 100, y: 200, width: 300, height: 150 }), { x: 100, y: 200, width: 300, height: 150 });
+  assert.deepEqual(normalizeLocation({ x: 0.1, y: 0.2, width: 0.3, height: 0.15 }), { x: 100, y: 200, width: 300, height: 150 });
+  assert.deepEqual(normalizeLocation([100, 200, 400, 350]), { x: 100, y: 200, width: 300, height: 150 });
+  assert.deepEqual(normalizeLocation({ x1: 100, y1: 200, x2: 400, y2: 350 }), { x: 100, y: 200, width: 300, height: 150 });
+  assert.equal(normalizeLocation({ x: -10, y: 0, width: 100, height: 100 }), null);
+  assert.equal(normalizeLocation({ x: 900, y: 0, width: 200, height: 100 }), null);
+
+  const buffer = await sharp({ create: { width: 400, height: 200, channels: 3, background: '#fff' } }).png().toBuffer();
+  const crop = await cropEvidence({ buffer }, { x: 100, y: 100, width: 200, height: 200 });
+  assert.ok(crop.width > 80);
+  assert.ok(crop.padded_location.x < 100);
+});
+
 test('Patram adapter sends multi-page images to an OpenAI-compatible endpoint', async t => {
   const requests = [];
   const fixture = http.createServer(async (request, response) => {
@@ -41,7 +55,7 @@ test('Patram adapter sends multi-page images to an OpenAI-compatible endpoint', 
     for await (const chunk of request) chunks.push(chunk);
     requests.push({ headers: request.headers, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ answer: 'REF-42', supporting_text: 'Reference: REF-42', page_number: 2, missing: false, uncertain: false }) } }] }));
+    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ answer: 'REF-42', supporting_text: 'Reference: REF-42', page_number: 2, evidence_location: [100, 100, 400, 200], missing: false, uncertain: false }) } }] }));
   });
   await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => fixture.close(resolve)));
@@ -51,6 +65,7 @@ test('Patram adapter sends multi-page images to an OpenAI-compatible endpoint', 
       const result = await read([{ dataUrl: 'data:image/png;base64,AA==' }, { dataUrl: 'data:image/png;base64,AQ==' }], 'What is the reference?', pass);
       assert.equal(result.answer, 'REF-42');
       assert.equal(result.page_number, 2);
+      assert.deepEqual(result.evidence_location, { x: 100, y: 100, width: 300, height: 100 });
     }
   });
   assert.equal(requests.length, 3);
@@ -76,12 +91,18 @@ test('majority disagreement is accepted only after a matching supported crop rer
   assert.equal(result.answer, 'REF-42');
   assert.equal(result.evidence.at(-1).pass, 'targeted_crop');
   assert.ok(result.cropped_evidence.data_url.startsWith('data:image/jpeg;base64,'));
+  assert.ok(result.pass_latencies_ms.length === 4);
 });
 
-test('stress-set specification is seeded by fixed types and severity levels', () => {
+test('stress-set specification includes handwriting and fixed severity levels', () => {
   const cases = caseSpecs({ samplesPerCase: 2 });
-  assert.equal(cases.length, 70);
-  assert.deepEqual([...new Set(cases.map(item => item.corruption))], ['clean', 'blur', 'skew', 'low_contrast', 'photocopy', 'partial_page', 'missing_field', 'conflicting_values', 'similar_numbers', 'multilingual', 'prompt_injection', 'unanswerable']);
+  assert.equal(cases.length, 76);
+  assert.deepEqual([...new Set(cases.map(item => item.corruption))], [
+    'clean', 'blur', 'skew', 'low_contrast', 'photocopy', 'handwriting',
+    'partial_page', 'missing_field', 'conflicting_values', 'similar_numbers',
+    'multilingual', 'prompt_injection', 'unanswerable'
+  ]);
+  assert.ok(cases.some(item => item.corruption === 'handwriting' && item.severity === 'high'));
   assert.ok(cases.some(item => item.corruption === 'blur' && item.severity === 'high'));
 });
 
@@ -124,7 +145,7 @@ test('DocVQA converter preserves all annotated answers and relative image paths'
   assert.equal(path.resolve(path.dirname(outputPath), row.image_path), path.join(images, 'page.png'));
 });
 
-test('mock-mode API is explicit and never accepts mock answers', async t => {
+test('mock-mode API serves dashboard assets, stress set, and never accepts mock answers', async t => {
   const image = await sharp({ create: { width: 200, height: 120, channels: 3, background: '#fff' } }).png().toBuffer();
   const server = createAppServer();
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -133,6 +154,21 @@ test('mock-mode API is explicit and never accepts mock answers', async t => {
     const base = `http://127.0.0.1:${server.address().port}`;
     const health = await fetch(`${base}/api/health`).then(response => response.json());
     assert.equal(health.inference_mode, 'mock');
+    assert.equal(health.stress_set_count, 76);
+
+    const htmlRes = await fetch(`${base}/`);
+    assert.equal(htmlRes.status, 200);
+    assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal((await fetch(`${base}/styles.css`)).status, 200);
+    assert.equal((await fetch(`${base}/app.js`)).status, 200);
+
+    const stressList = await fetch(`${base}/api/stress-set?corruption=handwriting`).then(r => r.json());
+    assert.equal(stressList.filtered, 6);
+    const imgRes = await fetch(`${base}${stressList.items[0].image_url}`);
+    assert.equal(imgRes.status, 200);
+    assert.equal(imgRes.headers.get('content-type'), 'image/png');
+    assert.equal((await fetch(`${base}/api/stress-set/image/..%2F..%2Fpackage.json`)).status, 404);
+
     const response = await fetch(`${base}/api/verify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -142,5 +178,13 @@ test('mock-mode API is explicit and never accepts mock answers', async t => {
     assert.equal(response.status, 200);
     assert.equal(result.inference_mode, 'mock');
     assert.equal(result.status, 'ABSTAIN');
+
+    const stressVerify = await fetch(`${base}/api/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stressId: stressList.items[0].id, acceptThreshold: 0.9 })
+    }).then(r => r.json());
+    assert.equal(stressVerify.status, 'ABSTAIN');
+    assert.equal(stressVerify.inference_mode, 'mock');
   });
 });
