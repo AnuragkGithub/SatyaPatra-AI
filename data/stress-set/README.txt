@@ -1,0 +1,1 @@
+Synthetic-only document QA stress set. All names, references, dates and amounts are generated placeholders. Ground-truth manifest is written before any model inference. No synthetic handwriting is included. Split is deterministic by sample index.

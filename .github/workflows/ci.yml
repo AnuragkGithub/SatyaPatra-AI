@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run test:e2e
+      - run: npm run stress:generate -- --output ${{ runner.temp }}/satyapatra-stress --samples-per-case 1
+      - name: Confirm benchmark refuses mock inference
+        run: |
+          if PATRAM_MOCK=1 npm run evaluate -- --input data/stress-set/manifest.jsonl --split evaluation; then
+            echo "Mock inference must not produce a benchmark report."
+            exit 1
+          fi
