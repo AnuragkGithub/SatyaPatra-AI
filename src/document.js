@@ -1,8 +1,15 @@
-import sharp from 'sharp';
-import { createCanvas } from '@napi-rs/canvas';
-
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const MAX_IMAGE_PIXELS = 40_000_000;
+
+let sharpLoader;
+async function loadSharp() {
+  if (sharpLoader === undefined) {
+    sharpLoader = import('sharp')
+      .then(mod => mod.default ?? mod)
+      .catch(() => null);
+  }
+  return sharpLoader;
+}
 
 export function normalizeLocation(raw) {
   if (!raw) return null;
@@ -61,7 +68,16 @@ function dataUrlBuffer(data, mimeType) {
   return { mimeType: String(mimeType ?? '').toLowerCase(), buffer: Buffer.from(data, 'base64') };
 }
 
-async function normalizeImage(buffer) {
+async function normalizeImage(buffer, mimeType = 'image/jpeg') {
+  const sharp = await loadSharp();
+  if (!sharp) {
+    return {
+      buffer,
+      dataUrl: `data:${mimeType};base64,${buffer.toString('base64')}`,
+      width: null,
+      height: null
+    };
+  }
   let metadata;
   try {
     metadata = await sharp(buffer, { limitInputPixels: MAX_IMAGE_PIXELS }).metadata();
@@ -85,10 +101,12 @@ async function normalizeImage(buffer) {
 
 async function renderPdf(buffer, maxPages) {
   let pdfjs;
+  let createCanvas;
   try {
     pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    ({ createCanvas } = await import('@napi-rs/canvas'));
   } catch {
-    throw new Error('PDF rendering is unavailable in this Node.js environment.');
+    throw new Error('PDF rendering is unavailable in this environment. Upload PNG, JPEG, or WebP, or run locally with Node.js.');
   }
   let pdf;
   try {
@@ -106,7 +124,7 @@ async function renderPdf(buffer, maxPages) {
     const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
     await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
     const pageBuffer = canvas.toBuffer('image/png');
-    const normalized = await normalizeImage(pageBuffer);
+    const normalized = await normalizeImage(pageBuffer, 'image/png');
     pages.push({ ...normalized, pageNumber });
   }
   return pages;
@@ -117,10 +135,12 @@ export async function prepareDocument(input, { maxBytes = 15 * 1024 * 1024, maxP
   if (!buffer.length || buffer.length > maxBytes) throw new Error(`Document must be between 1 byte and ${maxBytes} bytes.`);
   if (mimeType === 'application/pdf') return renderPdf(buffer, maxPages);
   if (!IMAGE_TYPES.has(mimeType)) throw new Error('Supported formats are PNG, JPEG, WebP, and PDF.');
-  return [await normalizeImage(buffer)];
+  return [await normalizeImage(buffer, mimeType)];
 }
 
 export async function cropEvidence(page, rawLocation, { paddingRatio = 0.15 } = {}) {
+  const sharp = await loadSharp();
+  if (!sharp) return null;
   const location = normalizeLocation(rawLocation);
   if (!location) return null;
   const { width, height } = await sharp(page.buffer).metadata();
